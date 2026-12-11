@@ -64,6 +64,7 @@ import kotlinx.coroutines.delay
 fun HomeScreen(
     ui: UiState,
     country: String,
+    secureMode: Boolean,
     appMode: String,
     selectedCount: Int,
     onPower: () -> Unit,
@@ -113,7 +114,8 @@ fun HomeScreen(
             Spacer(Modifier.height(6.dp))
             val sub = when (ui.phase) {
                 Phase.IDLE -> "Tap the button to connect"
-                Phase.CONNECTED -> "Your selected apps are using ${Countries.flagOf(ui.countryCode)} ${Countries.nameOf(ui.countryCode)}"
+                Phase.CONNECTED -> (if (ui.secure) "🔒 Encrypted  •  " else "") +
+                    "${Countries.flagOf(ui.countryCode)} ${Countries.nameOf(ui.countryCode)}"
                 else -> ui.message
             }
             Text(sub, color = TextDim, fontSize = 14.sp, textAlign = TextAlign.Center)
@@ -137,7 +139,8 @@ fun HomeScreen(
             SettingCard(
                 leading = Countries.flagOf(country),
                 title = Countries.nameOf(country),
-                subtitle = "Location  •  tap to change country",
+                subtitle = if (secureMode) "🔒 Secure (encrypted)  •  tap to change"
+                else "🌐 Free proxy  •  tap to change",
                 onClick = onCountry
             )
             Spacer(Modifier.height(12.dp))
@@ -150,7 +153,8 @@ fun HomeScreen(
 
             Spacer(Modifier.height(20.dp))
             Text(
-                "Free public servers can be slow or change often. Avoid banking/passwords on free servers.",
+                if (secureMode) "Secure servers: VPN Gate volunteer network (vpngate.net). Encrypted, but run by volunteers — avoid banking on free servers."
+                else "Free proxies are NOT encrypted and may not open blocked sites. Use Secure mode for that.",
                 color = TextDim.copy(alpha = 0.7f), fontSize = 11.sp, textAlign = TextAlign.Center
             )
         }
@@ -168,7 +172,6 @@ private fun ConnectedInfo(ui: UiState) {
     }
     val secs = if (ui.connectedAt > 0) (now - ui.connectedAt) / 1000 else 0
     val time = String.format("%02d:%02d:%02d", secs / 3600, (secs % 3600) / 60, secs % 60)
-    val s = ui.server
     Row(
         Modifier
             .fillMaxWidth()
@@ -179,13 +182,13 @@ private fun ConnectedInfo(ui: UiState) {
         horizontalArrangement = Arrangement.SpaceEvenly
     ) {
         InfoCell("Time", time)
-        InfoCell("Ping", if (s != null && s.latencyMs > 0) "${s.latencyMs} ms" else "—")
+        InfoCell("Ping", if (ui.pingMs > 0) "${ui.pingMs} ms" else "—")
         InfoCell("Data", formatBytes(ui.bytes))
-        InfoCell("Type", s?.typeLabel ?: "—")
+        InfoCell("Type", ui.typeLabel.ifBlank { "—" })
     }
-    if (s != null) {
+    if (ui.serverLabel.isNotBlank()) {
         Spacer(Modifier.height(6.dp))
-        Text("Server ${s.host}  •  ${ui.serversFound} found", color = TextDim, fontSize = 12.sp)
+        Text("Server ${ui.serverLabel}  •  ${ui.serversFound} found", color = TextDim, fontSize = 12.sp)
     }
 }
 

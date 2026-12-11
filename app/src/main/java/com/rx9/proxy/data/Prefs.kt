@@ -9,6 +9,20 @@ class Prefs(context: Context) {
         get() = sp.getString("country", Countries.AUTO) ?: Countries.AUTO
         set(v) = sp.edit().putString("country", v).apply()
 
+    /** SERVER_SECURE = encrypted VPN Gate (SSTP), SERVER_PROXY = free public proxies */
+    var serverMode: String
+        get() = sp.getString("server_mode", SERVER_SECURE) ?: SERVER_SECURE
+        set(v) = sp.edit().putString("server_mode", v).apply()
+
+    /** Country for Secure mode (VPN Gate) */
+    var secureCountry: String
+        get() = sp.getString("secure_country", Countries.AUTO) ?: Countries.AUTO
+        set(v) = sp.edit().putString("secure_country", v).apply()
+
+    /** Country currently in use for the selected mode */
+    val activeCountry: String
+        get() = if (serverMode == SERVER_SECURE) secureCountry else country
+
     /** MODE_ALL = every app uses RX9, MODE_SELECTED = only the chosen apps */
     var appMode: String
         get() = sp.getString("app_mode", MODE_ALL) ?: MODE_ALL
@@ -26,5 +40,7 @@ class Prefs(context: Context) {
     companion object {
         const val MODE_ALL = "ALL"
         const val MODE_SELECTED = "SELECTED"
+        const val SERVER_SECURE = "SECURE"
+        const val SERVER_PROXY = "PROXY"
     }
 }

@@ -20,6 +20,8 @@ import com.rx9.proxy.data.Phase
 import com.rx9.proxy.data.Prefs
 import com.rx9.proxy.data.Rx9State
 import com.rx9.proxy.data.UiState
+import com.rx9.proxy.vpn.sstp.SstpClient
+import com.rx9.proxy.vpn.sstp.SstpConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -29,7 +31,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class Rx9VpnService : VpnService() {
 
@@ -43,6 +49,7 @@ class Rx9VpnService : VpnService() {
         private const val CHANNEL = "rx9"
         private const val NOTIF_ID = 9
         private const val MTU = 8500
+        private const val SECURE_MTU = 1400
         private const val TUN_IP4 = "198.18.0.1"
         private const val FAKE_DNS = "198.18.0.2"
 
@@ -59,24 +66,39 @@ class Rx9VpnService : VpnService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
     private var tun: ParcelFileDescriptor? = null
-    private var bridge: SocksBridge? = null
-    private var pool: ProxyPool? = null
     private var mainJob: Job? = null
     private var statsJob: Job? = null
-    private val refinding = AtomicBoolean(false)
     private var countryCode = Countries.AUTO
+    private var secureMode = true
+
+    // free-proxy mode
+    private var bridge: SocksBridge? = null
+    private var pool: ProxyPool? = null
+    private val refinding = AtomicBoolean(false)
+
+    // secure (VPN Gate SSTP) mode
+    @Volatile private var sstp: SstpClient? = null
+    private var secureList: List<VgCandidate> = emptyList()
+    private var secureIndex = 0
+
+    /** Bumped on every teardown, so old background work knows it must stop. */
+    private val generation = AtomicInteger(0)
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_DISCONNECT -> disconnect(null)
             ACTION_RECONNECT -> { teardown(); connect() }
-            ACTION_NEXT -> pool?.next(manual = true)
-            ACTION_REAPPLY -> scope.launch {
-                synchronized(lock) {
-                    if (tun != null) {
-                        stopTunnel()
-                        if (!startTunnel()) {
-                            disconnect("Could not apply app list. Select at least one app.")
+            ACTION_NEXT -> if (secureMode) switchSecure(secureIndex + 1, wrap = true) else pool?.next(manual = true)
+            ACTION_REAPPLY -> {
+                if (secureMode) {
+                    if (sstp != null) switchSecure(secureIndex, wrap = true)
+                } else scope.launch {
+                    synchronized(lock) {
+                        if (tun != null) {
+                            stopTunnel()
+                            if (!startProxyTunnel()) {
+                                disconnect("Could not apply app list. Select at least one app.")
+                            }
                         }
                     }
                 }
@@ -97,19 +119,165 @@ class Rx9VpnService : VpnService() {
         super.onDestroy()
     }
 
-    // ------------------------------------------------------------------ connect
+    // ================================================================== connect
 
     private fun connect() {
         if (mainJob?.isActive == true || tun != null) return
         val prefs = Prefs(this)
-        countryCode = prefs.country
-        val cc = countryCode
-        val name = Countries.nameOf(cc)
+        secureMode = prefs.serverMode == Prefs.SERVER_SECURE
+        countryCode = prefs.activeCountry
+        val name = Countries.nameOf(countryCode)
         goForeground("Connecting to $name…")
+        if (secureMode) connectSecure(name) else connectProxy(prefs, name)
+    }
 
+    // ------------------------------------------------------------ secure mode
+
+    private fun connectSecure(name: String) {
+        val cc = countryCode
+        val gen = generation.get()
         mainJob = scope.launch {
             Rx9State.state.value = UiState(
-                phase = Phase.FINDING, countryCode = cc,
+                phase = Phase.FINDING, countryCode = cc, secure = true,
+                message = "Loading secure servers…"
+            )
+            val list = VpnGate.findWorking(cc, cacheDir) { tested, total, ok ->
+                Rx9State.update {
+                    it.copy(message = if (total == 0) "Loading secure servers…"
+                    else "Checking secure servers $tested/$total  •  $ok online")
+                }
+            }
+            if (!isActive) return@launch
+            if (list.isEmpty()) {
+                val all = VpnGate.load(cacheDir)
+                disconnect(
+                    if (all.isEmpty()) "Could not load the secure server list. Check your internet and try again."
+                    else "No secure server reachable in $name right now. Try Auto (Fastest) or another country."
+                )
+                return@launch
+            }
+            secureList = list
+            Rx9State.update { it.copy(serversFound = list.size) }
+            if (!startSecureFrom(0, gen) && gen == generation.get()) {
+                disconnect("Secure servers did not accept the connection. Try another country.")
+            }
+        }
+    }
+
+    /** Tries servers from [from] onwards until one connects. */
+    private fun startSecureFrom(from: Int, gen: Int): Boolean {
+        for (i in from until secureList.size) {
+            if (gen != generation.get()) return false
+            val c = secureList[i]
+            Rx9State.update {
+                it.copy(phase = Phase.CONNECTING,
+                    message = "Connecting to secure server ${i + 1}/${secureList.size}…")
+            }
+            val client = SstpClient(c.server.ip, c.port)
+            try {
+                client.open(8_000)
+                val cfg = client.negotiate(25_000)
+                val ok = synchronized(lock) {
+                    if (gen != generation.get()) false else startSecureTunnel(cfg, client)
+                }
+                if (!ok) {
+                    client.close()
+                    return false
+                }
+                secureIndex = i
+                val flag = Countries.flagOf(c.server.cc)
+                Rx9State.update {
+                    it.copy(
+                        phase = Phase.CONNECTED, message = "Connected", secure = true,
+                        countryCode = if (countryCode == Countries.AUTO) c.server.cc else countryCode,
+                        serverLabel = "$flag ${c.server.ip}", typeLabel = "SSTP 🔒",
+                        pingMs = c.latencyMs, connectedAt = System.currentTimeMillis()
+                    )
+                }
+                goForeground("Secure  •  $flag ${Countries.nameOf(c.server.cc)}")
+                startStats()
+                return true
+            } catch (e: Exception) {
+                client.close()
+            }
+        }
+        return false
+    }
+
+    private fun startSecureTunnel(cfg: SstpConfig, client: SstpClient): Boolean {
+        val builder = Builder()
+            .setSession("RX9 Secure • ${Countries.nameOf(countryCode)}")
+            .setMtu(SECURE_MTU)
+            .addAddress(InetAddress.getByAddress(cfg.ip), 32)
+            .addRoute("0.0.0.0", 0)
+        val dns = cfg.dns.ifEmpty { listOf(byteArrayOf(8, 8, 8, 8), byteArrayOf(1, 1, 1, 1)) }
+        for (d in dns) builder.addDnsServer(InetAddress.getByAddress(d))
+        try {
+            // capture IPv6 too, so it can't leak outside the tunnel (it is dropped)
+            builder.addAddress("fd00:9::1", 128)
+            builder.addRoute("::", 0)
+        } catch (_: Exception) {
+        }
+        builder.setBlocking(true)
+        if (!applyApps(builder)) return false
+        builder.setConfigureIntent(openAppIntent())
+
+        val fd = try { builder.establish() } catch (e: Exception) { null } ?: return false
+        tun = fd
+        sstp = client
+        client.startPump(FileInputStream(fd.fileDescriptor), FileOutputStream(fd.fileDescriptor)) { _ ->
+            onSecureLost(client)
+        }
+        return true
+    }
+
+    /** The secure connection dropped by itself -> move to the next server. */
+    private fun onSecureLost(client: SstpClient) {
+        if (sstp !== client) return   // we closed it on purpose
+        val gen = generation.get()
+        scope.launch {
+            Rx9State.update { it.copy(phase = Phase.CONNECTING, message = "Connection lost, switching server…") }
+            synchronized(lock) {
+                if (sstp === client) {
+                    sstp = null
+                    closeTun()
+                } else return@launch
+            }
+            if (!startSecureFrom(secureIndex + 1, gen) && !startSecureFrom(0, gen) &&
+                gen == generation.get()
+            ) {
+                disconnect("All secure servers stopped responding. Please connect again.")
+            }
+        }
+    }
+
+    private fun switchSecure(index: Int, wrap: Boolean) {
+        if (secureList.isEmpty()) return
+        val gen = generation.get()
+        scope.launch {
+            synchronized(lock) {
+                val old = sstp
+                sstp = null
+                old?.close()
+                closeTun()
+            }
+            statsJob?.cancel()
+            val start = if (index < secureList.size) index else 0
+            if (!startSecureFrom(start, gen) && !(wrap && start > 0 && startSecureFrom(0, gen)) &&
+                gen == generation.get()
+            ) {
+                disconnect("Could not switch server. Please connect again.")
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ free proxy mode
+
+    private fun connectProxy(prefs: Prefs, name: String) {
+        val cc = countryCode
+        mainJob = scope.launch {
+            Rx9State.state.value = UiState(
+                phase = Phase.FINDING, countryCode = cc, secure = false,
                 message = "Looking for servers in $name…"
             )
 
@@ -131,41 +299,37 @@ class Rx9VpnService : VpnService() {
             if (!isActive) return@launch
 
             if (servers.isEmpty()) {
-                val msg = if (cc == Countries.CUSTOM)
-                    "Your server is not responding. Check the address in My Server."
-                else
-                    "No working free server found for $name right now. Try another country or Auto (Fastest)."
-                disconnect(msg)
+                disconnect(
+                    if (cc == Countries.CUSTOM) "Your server is not responding. Check the address in My Server."
+                    else "No working free proxy found for $name right now. Try Secure mode or another country."
+                )
                 return@launch
             }
 
             val p = ProxyPool(servers)
-            p.onChange = { s -> Rx9State.update { it.copy(server = s) } }
+            p.onChange = { s -> Rx9State.update { it.copy(serverLabel = s?.host ?: "", typeLabel = s?.typeLabel ?: "", pingMs = s?.latencyMs ?: -1) } }
             p.onAllDead = { refind() }
             pool = p
             bridge = SocksBridge(p).start()
+            val first = p.current
 
             Rx9State.update {
-                it.copy(phase = Phase.CONNECTING, message = "Starting secure tunnel…",
-                    server = p.current, serversFound = servers.size)
+                it.copy(phase = Phase.CONNECTING, message = "Starting tunnel…", serversFound = servers.size,
+                    serverLabel = first?.host ?: "", typeLabel = first?.typeLabel ?: "", pingMs = first?.latencyMs ?: -1)
             }
 
-            val ok = synchronized(lock) { startTunnel() }
+            val ok = synchronized(lock) { startProxyTunnel() }
             if (!ok) {
                 disconnect("Could not start the VPN. If you chose \"Only selected apps\", select at least one app.")
                 return@launch
             }
 
-            Rx9State.update {
-                it.copy(phase = Phase.CONNECTED, message = "Connected",
-                    connectedAt = System.currentTimeMillis())
-            }
-            goForeground("Connected  •  ${Countries.flagOf(cc)} $name")
+            Rx9State.update { it.copy(phase = Phase.CONNECTED, message = "Connected", connectedAt = System.currentTimeMillis()) }
+            goForeground("Proxy  •  ${Countries.flagOf(cc)} $name")
             startStats()
         }
     }
 
-    /** All servers died while connected -> quietly search for new ones. */
     private fun refind() {
         if (!refinding.compareAndSet(false, true)) return
         scope.launch {
@@ -184,28 +348,9 @@ class Rx9VpnService : VpnService() {
         }
     }
 
-    private fun startStats() {
-        statsJob?.cancel()
-        statsJob = scope.launch {
-            while (isActive) {
-                try {
-                    val st = TProxyService.TProxyGetStats()
-                    if (st != null && st.size >= 4) {
-                        Rx9State.update { it.copy(bytes = st[1] + st[3]) }
-                    }
-                } catch (_: Throwable) {
-                }
-                delay(1000)
-            }
-        }
-    }
-
-    // ------------------------------------------------------------------ tunnel
-
     /** Must be called while holding [lock]. */
-    private fun startTunnel(): Boolean {
+    private fun startProxyTunnel(): Boolean {
         val b = bridge ?: return false
-        val prefs = Prefs(this)
         val builder = Builder()
             .setSession("RX9 • ${Countries.nameOf(countryCode)}")
             .setMtu(MTU)
@@ -218,25 +363,7 @@ class Rx9VpnService : VpnService() {
         } catch (_: Exception) {
         }
         builder.setBlocking(false)
-
-        if (prefs.appMode == Prefs.MODE_SELECTED) {
-            var added = 0
-            for (pkg in prefs.selectedApps) {
-                if (pkg == packageName) continue
-                try {
-                    builder.addAllowedApplication(pkg)
-                    added++
-                } catch (_: PackageManager.NameNotFoundException) {
-                }
-            }
-            if (added == 0) return false
-        } else {
-            try {
-                builder.addDisallowedApplication(packageName)
-            } catch (_: PackageManager.NameNotFoundException) {
-            }
-        }
-
+        if (!applyApps(builder)) return false
         builder.setConfigureIntent(openAppIntent())
 
         val fd = try { builder.establish() } catch (e: Exception) { null } ?: return false
@@ -270,24 +397,78 @@ class Rx9VpnService : VpnService() {
             false
         }
         if (!started) {
-            try { fd.close() } catch (_: Exception) {}
-            tun = null
+            closeTun()
             return false
         }
         return true
     }
 
-    /** Must be called while holding [lock]. */
-    private fun stopTunnel() {
-        try { TProxyService.TProxyStopService() } catch (_: Throwable) {}
+    // ================================================================== common
+
+    /** Per-app selection. Returns false if "selected apps" mode has no valid app. */
+    private fun applyApps(builder: Builder): Boolean {
+        val prefs = Prefs(this)
+        if (prefs.appMode == Prefs.MODE_SELECTED) {
+            var added = 0
+            for (pkg in prefs.selectedApps) {
+                if (pkg == packageName) continue
+                try {
+                    builder.addAllowedApplication(pkg)
+                    added++
+                } catch (_: PackageManager.NameNotFoundException) {
+                }
+            }
+            return added > 0
+        }
+        try {
+            builder.addDisallowedApplication(packageName)
+        } catch (_: PackageManager.NameNotFoundException) {
+        }
+        return true
+    }
+
+    private fun startStats() {
+        statsJob?.cancel()
+        statsJob = scope.launch {
+            while (isActive) {
+                try {
+                    val c = sstp
+                    if (secureMode) {
+                        if (c != null) Rx9State.update { it.copy(bytes = c.rxBytes.get() + c.txBytes.get()) }
+                    } else {
+                        val st = TProxyService.TProxyGetStats()
+                        if (st != null && st.size >= 4) Rx9State.update { it.copy(bytes = st[1] + st[3]) }
+                    }
+                } catch (_: Throwable) {
+                }
+                delay(1000)
+            }
+        }
+    }
+
+    private fun closeTun() {
         try { tun?.close() } catch (_: Exception) {}
         tun = null
     }
 
+    /** Must be called while holding [lock]. */
+    private fun stopTunnel() {
+        if (!secureMode) {
+            try { TProxyService.TProxyStopService() } catch (_: Throwable) {}
+        }
+        closeTun()
+    }
+
     private fun teardown() {
+        generation.incrementAndGet()
         mainJob?.cancel()
         statsJob?.cancel()
-        synchronized(lock) { stopTunnel() }
+        synchronized(lock) {
+            val s = sstp
+            sstp = null
+            s?.close()
+            stopTunnel()
+        }
         bridge?.stop()
         bridge = null
         pool = null
@@ -296,7 +477,7 @@ class Rx9VpnService : VpnService() {
     private fun disconnect(error: String?) {
         teardown()
         Rx9State.state.value = if (error != null)
-            UiState(phase = Phase.ERROR, message = error, countryCode = countryCode)
+            UiState(phase = Phase.ERROR, message = error, countryCode = countryCode, secure = secureMode)
         else UiState()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -325,7 +506,7 @@ class Rx9VpnService : VpnService() {
         }
         val n: Notification = NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_rx9)
-            .setContentTitle("RX9 Proxy")
+            .setContentTitle("RX9")
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

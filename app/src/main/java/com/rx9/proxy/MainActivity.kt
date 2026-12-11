@@ -49,6 +49,8 @@ private fun Rx9Root() {
 
     var screen by remember { mutableStateOf(Screen.HOME) }
     var country by remember { mutableStateOf(prefs.country) }
+    var secureMode by remember { mutableStateOf(prefs.serverMode == Prefs.SERVER_SECURE) }
+    var secureCountry by remember { mutableStateOf(prefs.secureCountry) }
     var appMode by remember { mutableStateOf(prefs.appMode) }
     var selected by remember { mutableStateOf(prefs.selectedApps) }
     var customServer by remember { mutableStateOf(prefs.customServer) }
@@ -98,7 +100,8 @@ private fun Rx9Root() {
     when (screen) {
         Screen.HOME -> HomeScreen(
             ui = ui,
-            country = country,
+            country = if (secureMode) secureCountry else country,
+            secureMode = secureMode,
             appMode = appMode,
             selectedCount = selected.size,
             onPower = {
@@ -111,12 +114,16 @@ private fun Rx9Root() {
         )
 
         Screen.COUNTRY -> CountryScreen(
-            current = country,
+            secureMode = secureMode,
+            secureCountry = secureCountry,
+            proxyCountry = country,
             customServer = customServer,
-            onPick = { code ->
-                val changed = code != country
-                country = code
-                prefs.country = code
+            onPick = { secure, code ->
+                val changed = secure != secureMode || code != (if (secure) secureCountry else country)
+                secureMode = secure
+                prefs.serverMode = if (secure) Prefs.SERVER_SECURE else Prefs.SERVER_PROXY
+                if (secure) { secureCountry = code; prefs.secureCountry = code }
+                else { country = code; prefs.country = code }
                 screen = Screen.HOME
                 if (changed && Rx9State.isBusy) {
                     // Switch location while connected

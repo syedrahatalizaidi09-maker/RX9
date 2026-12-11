@@ -1,6 +1,5 @@
 package com.rx9.proxy.data
 
-import com.rx9.proxy.vpn.ProxyServer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 
@@ -10,7 +9,10 @@ data class UiState(
     val phase: Phase = Phase.IDLE,
     val message: String = "",
     val countryCode: String = "",
-    val server: ProxyServer? = null,
+    val secure: Boolean = false,
+    val serverLabel: String = "",
+    val typeLabel: String = "",
+    val pingMs: Long = -1,
     val serversFound: Int = 0,
     val connectedAt: Long = 0L,
     val bytes: Long = 0L,

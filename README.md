@@ -3,7 +3,8 @@
 Browsec jaisi Android proxy app — duniya ke kisi bhi mulk ka server ek tap par.
 
 ## Features
-- **Poori duniya ke ~250 countries** (search ke saath), Popular list, aur **Auto (Fastest)**
+- **🔒 Secure mode (naya, default)**: encrypted VPN (SSTP, port 443) — free [VPN Gate](https://www.vpngate.net) servers (University of Tsukuba, Japan). Internet provider sites nahi dekh sakta, is liye **blocked sites khulti hain**
+- **🌐 Free Proxy mode**: poori duniya ke ~250 countries (search ke saath), Popular list, aur **Auto (Fastest)**
 - Bara **Connect button** (Browsec style) — connect, connecting animation, connected timer, ping, data used
 - **Per-app proxy**: "All apps" ya **"Only selected apps"** — jitni marzi apps select karein (Chrome, YouTube, WhatsApp...), baqi apps normal internet par chalengi
 - **Change server** button + server band ho to **khud agla server** pakar leta hai
