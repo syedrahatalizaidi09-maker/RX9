@@ -1,0 +1,43 @@
+name: Build RX9 APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download tun2socks engine (hev-socks5-tunnel)
+        run: |
+          rm -rf app/src/main/jni/hev-socks5-tunnel
+          git clone --depth 1 --branch 2.21.0 --recursive --shallow-submodules \
+            https://github.com/heiher/hev-socks5-tunnel app/src/main/jni/hev-socks5-tunnel
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install Android NDK
+        run: |
+          (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.2.12479018" > /dev/null
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --stacktrace
+
+      - name: Rename APK
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/release/*.apk out/RX9.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RX9-apk
+          path: out/RX9.apk

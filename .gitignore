@@ -1,0 +1,10 @@
+.gradle/
+build/
+app/build/
+app/.cxx/
+local.properties
+.idea/
+*.iml
+.DS_Store
+# tun2socks engine is downloaded by the build workflow
+app/src/main/jni/hev-socks5-tunnel/
